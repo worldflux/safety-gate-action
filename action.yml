@@ -782,7 +782,7 @@ runs:
             ;;
 
           *)
-            echo "::error::Unsupported WorldFlux action mode '$WF_MODE'. Expected one of: audit, diff, batch, gate, mod-gate, onnx-budget, curate, chunk-audit, sim-check"
+            echo "::error::Unsupported WorldFlux action mode '$WF_MODE'. Expected one of: audit, accept, lineage, verify-conversion, diff, batch, gate, mod-gate, onnx-budget, curate, chunk-audit, sim-check"
             exit 2
             ;;
         esac

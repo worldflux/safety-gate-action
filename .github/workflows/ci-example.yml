@@ -21,6 +21,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
@@ -38,7 +39,32 @@ jobs:
           .venv/bin/wflux mod-gate --help > /dev/null
           .venv/bin/wflux batch --help > /dev/null
           .venv/bin/wflux verify-mod-gate --help > /dev/null
+          .venv/bin/python -E -s -B scripts/verify_doc_truth.py --require-cli --require-git-tags
           .venv/bin/pytest tests/test_report.py tests/test_docs_and_truth.py -q
+      - name: Checkout shared truth module from worldflux-cli
+        if: github.event_name != 'pull_request'
+        uses: actions/checkout@v4
+        with:
+          repository: worldflux/worldflux-cli
+          path: .ci-sib-cli
+          sparse-checkout: scripts/verify_doc_truth.py
+          persist-credentials: false
+      - name: Verify _verify_doc_truth_shared.py matches worldflux-cli
+        if: github.event_name != 'pull_request'
+        run: |
+          python3 - <<'PY'
+          import hashlib, pathlib, shutil
+          a = pathlib.Path("scripts/_verify_doc_truth_shared.py")
+          b = pathlib.Path(".ci-sib-cli/scripts/verify_doc_truth.py")
+          if not a.is_file() or not b.is_file():
+              raise SystemExit(f"missing shared truth module: local={a.is_file()} cli={b.is_file()}")
+          ha = hashlib.sha256(a.read_bytes()).hexdigest()
+          hb = hashlib.sha256(b.read_bytes()).hexdigest()
+          if ha != hb:
+              raise SystemExit(f"shared truth mismatch: action={ha} cli={hb}")
+          print(f"OK: _verify_doc_truth_shared.py matches worldflux-cli ({ha[:12]})")
+          shutil.rmtree(".ci-sib-cli", ignore_errors=True)
+          PY
 
   consumer-check:
     runs-on: ubuntu-latest
@@ -63,6 +89,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -135,6 +162,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'

@@ -70,7 +70,7 @@ jobs:
           persist-credentials: false
       - name: Run WorldFlux PR Regression Diff
         id: comparison
-        uses: worldflux/safety-gate-action@v2  # pin exact commit SHA for strict reproducibility
+        uses: worldflux/safety-gate-action@v2.4.0  # pin exact commit SHA for strict reproducibility
         with:
           mode: diff
           baseline: ./base-repo/rollouts/main_baseline.mcap
@@ -117,13 +117,16 @@ Replace `<owner>`, `<repo>`, and `<workflow>.yml` with your workflow file to sho
 | `curate` | `inputs-path` or `candidate` | Checks LeRobot / MCAP episodes for zero-delta holds, calibration drift, and outlier episodes. Review the report before excluding data. |
 | `chunk-audit` | `candidate` | Locates action-chunk jumps, stalls, and stale repeats. Set `hz` to the recorded control rate (default `30`) and `chunk-size` to the prediction horizon (default `16`). |
 | `sim-check` | `candidate` | Validates a simulation configuration separately from trajectory diffing. Set `sim-target` and `sim-onnx` to compare deployment config and checkpoint. |
+| `accept` | `inputs-path`, `delivery-manifest`, `requirements` | Inspects a staged MCAP or numeric trajectory delivery against independent buyer requirements (`worldflux-cli >= 3.9.0`). |
+| `verify-conversion` | `baseline`, `candidate`, `conversion-contract` | Verifies keyed trajectory, ROS 2 JointState, and optional PyAV video integrity across conversions (`worldflux-cli >= 3.10.0`). |
+| `lineage` | `candidate`, `lineage-evidence`, `lineage-sha256` | Verifies numbered delivery and conversion receipt chains against an independently pinned SHA-256 (`worldflux-cli >= 3.11.0`). |
 
 ## MCAP input contract for diff
 
 Use `worldflux-cli>=3.8.0,<4.0.0` with a contract. Without one, the existing 3.x range still applies. Preinstalled older CLIs fail the contract preflight. This example assumes a trusted baseline checkout and an uncompressed recording.
 
 ```yaml
-- uses: worldflux/safety-gate-action@v2.1.0
+- uses: worldflux/safety-gate-action@v2.4.0
   id: checked
   with:
     mode: diff
@@ -143,7 +146,7 @@ Read `baseline_input_status`, `candidate_input_status` and `input_contract_sha25
 Use `mode: accept` with CLI 3.9.0 or later in the 3.x line. The supplier runs `wflux delivery-manifest lot --delivery-id arm-017 --out manifest.json` before transfer. The receiver verifies the manifest separately, stages the files without links, and uses a policy from the trusted base checkout. See [example requirements](https://github.com/worldflux/worldflux-cli/tree/v3.11.0/examples).
 
 ```yaml
-- uses: worldflux/safety-gate-action@v2.2.0
+- uses: worldflux/safety-gate-action@v2.4.0
   id: delivery
   with:
     mode: accept
@@ -183,7 +186,7 @@ Only VERIFIED passes. BROKEN (1), INCOMPLETE (3) and execution errors (2) fail. 
 Use `mode: verify-conversion` with CLI 3.10.0 or newer in the 3.x line. Keep the source, contract and expected acceptance receipt under the receiver's control. Inputs can be distinct files or directories. See the [contract and scope](https://github.com/worldflux/worldflux-cli/tree/v3.11.0#verify-a-conversion).
 
 ```yaml
-- uses: worldflux/safety-gate-action@v2.3.0
+- uses: worldflux/safety-gate-action@v2.4.0
   id: converted
   with:
     mode: verify-conversion
@@ -216,6 +219,7 @@ Use `fail-on: none` to collect findings without blocking the job (`wflux diff` w
 
 - **Air-gapped / self-hosted runners**: Stage wheels on a connected machine with `python -m pip download -d ./wheelhouse "worldflux-cli[all]==3.11.0"`, transfer `./wheelhouse` to your runner, and pass `wheelhouse-dir: ./wheelhouse` and `offline: 'true'`. Offline installation requires staged dependencies.
 - `policy-file`: Custom `worldflux.toml` path overriding `profile`.
+- `k-iqr`: IQR outlier multiplier for `curate` mode (default `1.5`).
 - `perturb` / `scenarios`: Comma-separated counterfactual sweeps (e.g. `blind-corner,wet-floor`) forwarded to `audit`, `diff`, and `gate` modes.
 - `junit-path` / `csv-path` / `export-fixes`: Opt-in output artifact paths for JUnit XML, fleet RFC-4180 CSV, and hard-negative `.jsonl` frames.
 - `python-version`: Python version pin for `actions/setup-python` (defaults to `3.12`).
@@ -223,10 +227,11 @@ Use `fail-on: none` to collect findings without blocking the job (`wflux diff` w
 - `install-zstd: 'true'` (default) installs `zstandard` automatically on Python `< 3.14` for ROS 2 Zstd `.mcap` chunks (Python `>= 3.14` uses stdlib `compression.zstd`).
 - `install-lz4: 'true'` installs `lz4` for ROS 2 LZ4 `.mcap` chunks.
 - `install-parquet: 'true'` installs `pyarrow` for LeRobot `.parquet` trajectories.
+- `install-video: 'true'` installs PyAV (`av`) for mapped MP4 video checks in `verify-conversion` mode.
 
 ## Outputs
 
-The evaluation step writes `outcome`, `exit_code` (the CLI status), `passed`, `failure_count`, `verdict`, `report_path`, `json_path`, `sarif_path`, `junit_path`, and `report_sha256`. Disabling `github-summary` keeps these outputs. Unsupported artifacts and error paths are blank. If setup fails before evaluation, the action defaults to an error outcome with no evidence digest. Always check the job status.
+The evaluation step writes `baseline_input_status`, `candidate_input_status`, `input_contract_sha256`, `outcome`, `exit_code` (the CLI status), `passed`, `failure_count`, `verdict`, `report_path`, `json_path`, `sarif_path`, `junit_path`, and `report_sha256`. Disabling `github-summary` keeps these outputs. Unsupported artifacts and error paths are blank. If setup fails before evaluation, the action defaults to an error outcome with no evidence digest. Always check the job status.
 
 ---
 
@@ -234,6 +239,16 @@ The evaluation step writes `outcome`, `exit_code` (the CLI status), `passed`, `f
 
 ### Data handling
 The CLI reads inputs locally on your runner. Package installation uses the network unless staged via `wheelhouse-dir` + `offline: 'true'`, and GitHub receives workflow logs, summaries, and any artifacts you choose to publish. Use a self-hosted runner when recordings must stay strictly inside your own infrastructure.
+
+### Local contributor hooks
+
+Activate the versioned `pre-commit` (staged index) and `pre-push` (pushed commit archive(s) + sibling parity) documentation-truth hooks once per clone:
+
+```sh
+git config core.hooksPath .githooks
+```
+
+Both hooks run `scripts/verify_doc_truth.py` (stdlib only, delegating shared checks to the byte-identical vendored `scripts/_verify_doc_truth_shared.py`). For rare documented line-level exceptions, add a reason-required comment such as `<!-- doc-truth-ignore[rule]: <reason> -->` (reason >= 8 chars, >= 2 words or >= 4 CJK chars; rules: `all`, `version`, `license`, `cdr`, `limits`, `exit`, `python`, `overclaim`, `command`). When bumping the wrapped `worldflux-cli` version, sync docs across all three repos with `worldflux-data/scripts/sync_cli_version_docs.py --to <CLI_X.Y.Z> --include-siblings` (dry-run first, then `--apply`) and run `scripts/verify_doc_truth.py --require-cli --require-git-tags --require-siblings`. When releasing a new `safety-gate-action` tag without bumping `worldflux-cli`, run `worldflux-data/scripts/sync_cli_version_docs.py --action-tag <vX.Y.Z> --include-siblings` (dry-run first, then `--apply`) — do **not** pass `--to` — which updates the pinned `@vX.Y.Z` action tag references in `README.md`, `worldflux-data/README.md`, `worldflux-cli/README.md` (shields.io badge `%40vX.Y.Z`), and `worldflux-data/packages/worldflux-cli/README.md` (shields.io badge `%40vX.Y.Z`); then run `scripts/verify_doc_truth.py --require-cli --require-siblings`, create and push the git tag, and verify with `--require-git-tags`.
 
 ### Licensing
 This GitHub Action wrapper is licensed under the [MIT License](LICENSE).
