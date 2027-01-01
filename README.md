@@ -150,6 +150,7 @@ Use `mode: accept` with CLI 3.9.0 or later in the 3.x line. The supplier runs `w
   id: delivery
   with:
     mode: accept
+    cli-version: '3.11.0'
     inputs-path: incoming/lot
     delivery-manifest: incoming/manifest.json
     requirements: trusted/delivery-mcap.json
@@ -158,7 +159,9 @@ Use `mode: accept` with CLI 3.9.0 or later in the 3.x line. The supplier runs `w
     fail-on: not-accepted
 ```
 
-Pass `previous-receipt` for the same lot ID, CLI version and requirements to see file changes. Use `install-parquet: 'true'` for Parquet. Keep output artifacts and both documents outside the lot. The action emits aggregate results in the job summary and leaves the detailed reports on the runner. They can contain sensitive filenames and timing data.
+Pin the CLI on the first inspection and keep the same `cli-version` for every redelivery. To see file changes, add `previous-receipt: reports/prior.json` pointing to the saved receipt. The lot ID, CLI version and buyer requirements must match. Without a pin, a later run can install a newer CLI and the comparison will fail.
+
+Use `install-parquet: 'true'` for Parquet. Keep output artifacts and both documents outside the lot. The action emits aggregate results in the job summary and leaves the detailed reports on the runner. They can contain sensitive filenames and timing data.
 
 Default policy blocks REJECT (1), INCOMPLETE (3) and REVIEW (4). Only ACCEPT (0) passes. With `fail-on: none` the step permits those three findings but keeps the original status, `passed=false` and receipt hash. Execution errors still fail. A receipt does not establish rights, task success, physical safety or supplier identity.
 
@@ -171,6 +174,7 @@ Use CLI 3.11.0 or newer in the 3.x line. Stage the [numbered inspection receipts
   id: history
   with:
     mode: lineage
+    cli-version: '3.11.0'
     candidate: lot/final
     baseline: lot/original
     lineage-evidence: receipts
@@ -222,6 +226,7 @@ Use `fail-on: none` to collect findings without blocking the job (`wflux diff` w
 - `k-iqr`: IQR outlier multiplier for `curate` mode (default `1.5`).
 - `perturb` / `scenarios`: Comma-separated counterfactual sweeps (e.g. `blind-corner,wet-floor`) forwarded to `audit`, `diff`, and `gate` modes.
 - `junit-path` / `csv-path` / `export-fixes`: Opt-in output artifact paths for JUnit XML, fleet RFC-4180 CSV, and hard-negative `.jsonl` frames.
+- `cli-version: '3.11.0'` pins the exact stable 3.x.y CLI release for repeatable inspections and lineage checks. Leave it empty for the default version range. The release must meet the mode minimum. With `offline: 'true'`, stage that release in the wheelhouse or preinstall the matching `wflux` executable.
 - `python-version`: Python version pin for `actions/setup-python` (defaults to `3.12`).
 - `ignore-non-kinematic: 'true'` passes `--ignore-non-kinematic` to skip auxiliary ROS 2 topics (`/tf`, `/rosout`, `/clock`, `/diagnostics`, `CameraInfo`, `Image`).
 - `install-zstd: 'true'` (default) installs `zstandard` automatically on Python `< 3.14` for ROS 2 Zstd `.mcap` chunks (Python `>= 3.14` uses stdlib `compression.zstd`).
@@ -232,6 +237,12 @@ Use `fail-on: none` to collect findings without blocking the job (`wflux diff` w
 ## Outputs
 
 The evaluation step writes `baseline_input_status`, `candidate_input_status`, `input_contract_sha256`, `outcome`, `exit_code` (the CLI status), `passed`, `failure_count`, `verdict`, `report_path`, `json_path`, `sarif_path`, `junit_path`, and `report_sha256`. Disabling `github-summary` keeps these outputs. Unsupported artifacts and error paths are blank. If setup fails before evaluation, the action defaults to an error outcome with no evidence digest. Always check the job status.
+
+With `github-summary` enabled (the default), the action formats the verdict and any receipt digest in Markdown. It displays additional CLI details as plain text so links, tables, and HTML from the input cannot change the summary.
+
+The runner must provide a writable `GITHUB_OUTPUT`. If summaries are enabled, a missing `GITHUB_STEP_SUMMARY` produces a warning. A write failure to a configured destination fails the step. The action omits details that would push the step summary above 1 MiB, including any existing content.
+
+The action accepts up to 1 MiB of CLI output fields or a JSON receipt of up to 128 MiB and 64 levels of nesting. Invalid UTF-8 or malformed receipts fail even in advisory mode. The action limits displayed diagnostics to 1 MiB per command and removes terminal formatting and bidirectional controls from logs and summaries.
 
 ---
 

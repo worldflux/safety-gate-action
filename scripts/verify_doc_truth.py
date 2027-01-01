@@ -10,9 +10,11 @@ from __future__ import annotations
 import argparse
 import ast
 import importlib.util
+import os
 import re
 import subprocess
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -49,6 +51,23 @@ _REPORT_EXIT_MAP_KEYS: tuple[tuple[str, frozenset[str]], ...] = (
     ("accept", frozenset({"ACCEPT", "REJECT", "INCOMPLETE", "REVIEW"})),
     ("conversion", frozenset({"MATCH", "MISMATCH", "INCOMPLETE"})),
 )
+
+
+def _read_utf8(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{path}: invalid UTF-8 at byte {exc.start}") from exc
+
+
+@contextmanager
+def _isolate_cli_probes():
+    """A probe must never append its synthetic verdict to a runner command file."""
+    saved = {name: os.environ.pop(name) for name in ("GITHUB_OUTPUT", "GITHUB_STEP_SUMMARY") if name in os.environ}
+    try:
+        yield
+    finally:
+        os.environ.update(saved)
 
 
 def _load_vendored_shared_core(root: Path) -> Any:
@@ -179,7 +198,7 @@ def _resolve_tag_context(
 
 def parse_action_yml(action_yml: Path) -> tuple[list[str], str, str, list[str], list[str], list[str], dict[str, str]]:
     """Return (case_modes, mode_description, err_line, outputs, install_inputs, all_inputs, defaults)."""
-    text = action_yml.read_text(encoding="utf-8")
+    text = _read_utf8(action_yml)
     case_match = re.search(r'case "\$WF_MODE" in(.*?)\n        esac', text, re.DOTALL)
     if not case_match:
         raise ValueError(f'Could not find case "$WF_MODE" in {action_yml}')
@@ -213,6 +232,9 @@ def parse_action_yml(action_yml: Path) -> tuple[list[str], str, str, list[str], 
 
     out_match = re.search(r"\noutputs:\n(.*?)\nruns:\n", text, re.DOTALL)
     outputs = re.findall(r"^  ([a-z0-9_-]+):\s*$", out_match.group(1), re.MULTILINE) if out_match else []
+    for label, names in (("input", all_inputs), ("output", outputs), ("mode", modes)):
+        if not names or len(names) != len(set(names)):
+            raise ValueError(f"{action_yml}: missing or duplicate {label} declarations")
     return modes, mode_desc, err_line, outputs, install_inputs, all_inputs, defaults
 
 
@@ -236,8 +258,8 @@ def _extract_mode_block(src: str, mode: str) -> str:
 
 def derive_mode_required_inputs(action_yml: Path, lineage_sh: Path | None = None) -> dict[str, tuple[tuple[str, ...], ...]]:
     """Derive per-mode required input groups dynamically from action.yml and lineage.sh."""
-    text = action_yml.read_text(encoding="utf-8")
-    lin_text = lineage_sh.read_text(encoding="utf-8") if lineage_sh is not None and lineage_sh.is_file() else ""
+    text = _read_utf8(action_yml)
+    lin_text = _read_utf8(lineage_sh) if lineage_sh is not None and lineage_sh.is_file() else ""
     env_map: dict[str, str] = {}
     for m in re.finditer(r"^\s+(WF_[A-Z0-9_]+):\s*\$\{\{\s*inputs\.([a-z0-9_-]+)\s*\}\}", text, re.MULTILINE):
         env_map[m.group(1)] = m.group(2)
@@ -366,7 +388,7 @@ def _check_sga_step_required(
         return []
     errors: list[str] = []
     for group in mode_required[mode]:
-        if not any(k in step_with for k in group):
+        if not any(step_with.get(k, "").strip() for k in group):
             label = " or ".join(f"'{k}'" for k in group)
             errors.append(f"README.md:{step_lineno}: YAML step mode '{mode}' missing required input {label}")
     return errors
@@ -401,7 +423,7 @@ def _validate_yaml_and_pins(
 
     def _flush_step() -> None:
         nonlocal in_sga_step, in_with, step_with
-        if in_sga_step and step_with:
+        if in_sga_step:
             errors.extend(_check_sga_step_required(sga_step_lineno, step_with, all_modes, mode_required))
         in_sga_step = False
         in_with = False
@@ -471,6 +493,8 @@ def _validate_yaml_and_pins(
                 key_m = re.match(r"^\s*([a-z0-9_-]+)\s*:\s*(.*?)\s*(?:#.*)?$", line)
                 if key_m:
                     k, raw_v = key_m.group(1), key_m.group(2).strip().strip("'\"")
+                    if k in step_with:
+                        errors.append(f"README.md:{lineno}: duplicate YAML action input '{k}'")
                     step_with[k] = raw_v
                     if k not in all_inputs:
                         errors.append(f"README.md:{lineno}: YAML snippet uses unknown action input '{k}'")
@@ -588,7 +612,7 @@ def _extract_report_py_exit_codes(report_py: Path) -> dict[str, int]:
     """Read Action's own verdict exit maps directly from report.py via AST (zero CLI/sibling dependency)."""
     if not report_py.is_file():
         return {}
-    tree = ast.parse(report_py.read_text(encoding="utf-8"), filename=str(report_py))
+    tree = ast.parse(_read_utf8(report_py), filename=str(report_py))
     out: dict[str, int] = {}
     for node in ast.walk(tree):
         if not isinstance(node, ast.Dict):
@@ -646,6 +670,7 @@ def _load_cli_exits_for_action(
     shared_core: Any,
     *,
     siblings_from_head: bool = False,
+    require_cli: bool = False,
 ) -> dict[str, int]:
     """Merge report.py AST exit maps with live shared_core.extract_cli_exit_codes when CLI is importable."""
     out = _extract_report_py_exit_codes(root / "report.py")
@@ -672,10 +697,13 @@ def _load_cli_exits_for_action(
             Path(cli_file).resolve().parents[2] if cli_file else root
         )
         try:
-            cli_codes = shared_core.extract_cli_exit_codes(pkg_root)
-            out.update(cli_codes)
-        except Exception:
-            # Fallback to partial module dict extraction only if full diff probe cannot run.
+            with _isolate_cli_probes():
+                cli_codes = shared_core.extract_cli_exit_codes(pkg_root)
+        except (ImportError, AttributeError, OSError, RuntimeError, TypeError, ValueError, KeyError) as exc:
+            if require_cli:
+                raise RuntimeError(f"CLI exit-code validation failed: {exc}") from exc
+            print(f"WARNING: CLI exit-code probe failed ({exc}); using available exit maps", file=sys.stderr)
+            # Preserve the AST fallback for standalone checkouts.
             try:
                 from worldflux_cli import delivery as del_mod  # type: ignore[import-not-found]
                 from worldflux_cli import lineage as lin_mod  # type: ignore[import-not-found]
@@ -687,7 +715,9 @@ def _load_cli_exits_for_action(
                     if isinstance(k, str) and type(v) is int:
                         out[f"accept_{k.upper()}"] = v
             except ImportError:
-                pass
+                return out
+        else:
+            out.update(cli_codes)
         return out
     finally:
         _restore_cli_src(used, orig_path, saved_mods)
@@ -1003,7 +1033,7 @@ def _run_checks_with_core(
 ) -> tuple[list[str], int, int]:
     action_yml = root / "action.yml"
     readme_path = root / "README.md"
-    readme = shared_core.read_text(readme_path)
+    readme = _read_utf8(readme_path)
     ignore_map, _ = shared_core.parse_ignore_directives(readme)
     errors.extend(shared_core.check_ignore_directives("README.md", readme))
 
@@ -1191,9 +1221,12 @@ def _run_checks_with_core(
     ci_path = root / ".github/workflows/ci-example.yml"
     errors.extend(shared_core.check_action_version_ranges(action_yml, readme_path=readme_path, ci_yml_path=ci_path))
     cli_exits = _load_cli_exits_for_action(
-        root, eff_parent, cli_src_override, shared_core, siblings_from_head=siblings_from_head
+        root, eff_parent, cli_src_override, shared_core, siblings_from_head=siblings_from_head, require_cli=require_cli
     )
     if cli_exits:
+        for key, code in sorted(_extract_report_py_exit_codes(root / "report.py").items()):
+            if cli_exits.get(key) != code:
+                errors.append(f"report.py: {key} exit code {code} disagrees with CLI {cli_exits.get(key)}")
         errors.extend(shared_core.check_exit_code_claims("README.md", readme, cli_exits))
 
     allowed_min_versions = set(
@@ -1248,7 +1281,12 @@ def _run_checks_with_core(
         )
         try:
             proto_limits = shared_core.extract_protocol_limits(proto_pkg_root)
-        except Exception:
+        except (ImportError, AttributeError, OSError, RuntimeError, TypeError, ValueError) as exc:
+            msg = f"could not verify CLI protocol limits: {exc}"
+            if require_cli:
+                errors.append(msg)
+            else:
+                print(f"WARNING: {msg}", file=sys.stderr)
             proto_limits = {}
         if proto_limits:
             errors.extend(shared_core.check_protocol_limits("README.md", readme, proto_limits))
@@ -1292,6 +1330,9 @@ def _run_checks_with_core(
                         preferred_branch=sibling_branch or shared_core.current_git_branch(root),
                     ):
                         compare_repo_root = export_dir
+                    else:
+                        errors.append("sibling parity: could not export committed worldflux-data action")
+                        return errors, len(canonical_modes), len(outputs)
                 compare_mono = compare_repo_root / "integrations" / "github-safety-action"
                 for fname in ("action.yml", "report.py", "lineage.sh"):
                     here_f = root / fname
@@ -1389,22 +1430,26 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--require-git-tags", action="store_true", help="Fail if git tags cannot be resolved")
     args = parser.parse_args(argv)
 
-    errors, mode_count, output_count = run_checks(
-        args.root.resolve(),
-        check_siblings=args.check_siblings,
-        siblings_parent=args.siblings_parent.resolve() if args.siblings_parent else None,
-        require_siblings=args.require_siblings,
-        siblings_from_head=args.siblings_from_head,
-        sibling_branch=args.sibling_branch or None,
-        require_cli=args.require_cli,
-        git_root=args.git_root.resolve() if args.git_root else None,
-        git_ref=args.git_ref,
-        require_git_tags=args.require_git_tags,
-    )
+    try:
+        errors, mode_count, output_count = run_checks(
+            args.root.resolve(),
+            check_siblings=args.check_siblings,
+            siblings_parent=args.siblings_parent.resolve() if args.siblings_parent else None,
+            require_siblings=args.require_siblings,
+            siblings_from_head=args.siblings_from_head,
+            sibling_branch=args.sibling_branch or None,
+            require_cli=args.require_cli,
+            git_root=args.git_root.resolve() if args.git_root else None,
+            git_ref=args.git_ref,
+            require_git_tags=args.require_git_tags,
+        )
+    except (OSError, ValueError, SyntaxError, ImportError, RuntimeError, subprocess.SubprocessError) as exc:
+        errors = [str(exc)]
     if errors:
         print("verify_doc_truth: FAILED", file=sys.stderr)
         for err in errors:
-            print(f"  - {err}", file=sys.stderr)
+            message = " ".join(err.splitlines())
+            print(f"  - {message}", file=sys.stderr)
         return 1
     print(f"verify_doc_truth: PASSED ({mode_count} action modes, {output_count} outputs)")
     return 0

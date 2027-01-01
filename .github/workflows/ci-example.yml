@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash
+
 concurrency:
   group: safety-gate-ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -18,15 +22,15 @@ jobs:
     timeout-minutes: 8
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
           fetch-depth: 0
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
         with:
           enable-cache: true
           cache-dependency-glob: ".github/workflows/ci-example.yml"
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
       - name: Install worldflux-cli 3.11.0 and run self-tests
@@ -40,10 +44,10 @@ jobs:
           .venv/bin/wflux batch --help > /dev/null
           .venv/bin/wflux verify-mod-gate --help > /dev/null
           .venv/bin/python -E -s -B scripts/verify_doc_truth.py --require-cli --require-git-tags
-          .venv/bin/pytest tests/test_report.py tests/test_docs_and_truth.py -q
+          GIT_ALLOW_PROTOCOL='file' .venv/bin/pytest tests/ -q
       - name: Checkout shared truth module from worldflux-cli
         if: github.event_name != 'pull_request'
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: worldflux/worldflux-cli
           path: .ci-sib-cli
@@ -52,7 +56,7 @@ jobs:
       - name: Verify _verify_doc_truth_shared.py matches worldflux-cli
         if: github.event_name != 'pull_request'
         run: |
-          python3 - <<'PY'
+          python3 -I -X utf8 - <<'PY'
           import hashlib, pathlib, shutil
           a = pathlib.Path("scripts/_verify_doc_truth_shared.py")
           b = pathlib.Path(".ci-sib-cli/scripts/verify_doc_truth.py")
@@ -63,7 +67,7 @@ jobs:
           if ha != hb:
               raise SystemExit(f"shared truth mismatch: action={ha} cli={hb}")
           print(f"OK: _verify_doc_truth_shared.py matches worldflux-cli ({ha[:12]})")
-          shutil.rmtree(".ci-sib-cli", ignore_errors=True)
+          shutil.rmtree(".ci-sib-cli")
           PY
 
   consumer-check:
@@ -86,11 +90,11 @@ jobs:
             contract: 'inputs.json'
             offline: 'false'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
           fetch-depth: 0
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
       - name: Generate a synthetic recording with the published CLI
@@ -98,10 +102,10 @@ jobs:
           CLI_VERSION: ${{ matrix.version }}
         run: |
           if [ -n "$CLI_VERSION" ]; then
-            python -m pip install --only-binary=:all: "worldflux-cli==$CLI_VERSION"
+            python -I -m pip install --only-binary=:all: "worldflux-cli==$CLI_VERSION"
             wflux sample --preset warehouse-mcap --out warehouse.mcap
           else
-            python -m venv "$RUNNER_TEMP/generator"
+            python -I -m venv "$RUNNER_TEMP/generator"
             "$RUNNER_TEMP/generator/bin/pip" install --only-binary=:all: worldflux-cli==3.8.0
             "$RUNNER_TEMP/generator/bin/wflux" sample --preset warehouse-mcap --out warehouse.mcap
             if command -v wflux; then exit 1; fi
@@ -135,7 +139,7 @@ jobs:
             [[ "$actual" =~ ^wflux[[:space:]]3[.]([89]|[1-9][0-9]+)[.][0-9]+$ ]]
           fi
           test "$RESULT" = pass
-          python - <<'PY'
+          python -I -X utf8 - <<'PY'
           import json, os
           from pathlib import Path
           receipt = json.loads(Path("receipt.json").read_bytes())
@@ -159,17 +163,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 6
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
           fetch-depth: 0
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
       - name: Stage a numeric delivery and an independent inventory
         shell: bash
         run: |
-          python - <<'PY'
+          python -I -X utf8 - <<'PY'
           import hashlib, json
           from pathlib import Path
           root = Path("synthetic-lot")
@@ -223,7 +227,7 @@ jobs:
         run: |
           test "$CONVERSION" = MATCH
           test -s conversion-result.html
-          python - <<'PY'
+          python -I -X utf8 - <<'PY'
           import json, os
           from pathlib import Path
           receipt = json.loads(Path("conversion-result.json").read_bytes())
@@ -237,13 +241,19 @@ jobs:
           cp conversion-result.json evidence/001-conversion.json
           cp accepted.json evidence/001-accept.json
           wflux lineage synthetic-lot --evidence evidence --source original --record --json record.json
-          python - <<'PY'
-          import json, os
+          python -I -X utf8 - <<'PY'
+          import json, os, re
           from pathlib import Path
           result = json.loads(Path("record.json").read_bytes())
-          assert result["verdict"] == "RECORDED" and len(result["events"]) == 2
-          with open(os.environ["GITHUB_OUTPUT"],"a") as f:
-              print("pin=" + result["lineage_sha256"], file=f)
+          if not isinstance(result, dict) or result.get("verdict") != "RECORDED":
+              raise SystemExit("Expected a recorded lineage")
+          events, pin = result.get("events"), result.get("lineage_sha256")
+          if not isinstance(events, list) or len(events) != 2:
+              raise SystemExit("Expected exactly two lineage events")
+          if not isinstance(pin, str) or not re.fullmatch("[0-9a-f]{64}", pin):
+              raise SystemExit("Invalid recorded lineage digest")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8", newline="\n") as f:
+              print("pin=" + pin, file=f)
           PY
       - id: verified
         uses: ./
@@ -263,10 +273,10 @@ jobs:
         run: |
           test "$VERDICT" = VERIFIED
           test -s lineage.html
-          python -c 'import json,os; assert json.load(open("lineage.json"))["report_sha256"] == os.environ["DIGEST"]'
+          python -I -X utf8 -c 'import json,os; assert json.load(open("lineage.json"))["report_sha256"] == os.environ["DIGEST"]'
       - name: Change a single source action while keeping the accepted target
         run: |
-          python - <<'PY'
+          python -I -X utf8 - <<'PY'
           import json
           from pathlib import Path
           path = Path("original/sample.jsonl")
@@ -292,7 +302,7 @@ jobs:
         run: |
           test "$RESULT" = MISMATCH
           test "$PASSED" = false
-          python - <<'PY'
+          python -I -X utf8 - <<'PY'
           import json
           from pathlib import Path
           receipt = json.loads(Path("drift.json").read_bytes())
@@ -319,7 +329,7 @@ jobs:
           test "$RESULT" = failure
           test "$VERDICT" = BROKEN
           test "$PASSED" = false
-          python -c 'import json; assert json.load(open("broken.json"))["finding"] == {"type":"source","code":"DATASET_CHANGED"}'
+          python -I -X utf8 -c 'import json; assert json.load(open("broken.json"))["finding"] == {"type":"source","code":"DATASET_CHANGED"}'
       - name: Check evidence and simulate an unannounced replacement
         env:
           VERDICT: ${{ steps.acceptance.outputs.verdict }}
@@ -327,7 +337,7 @@ jobs:
         run: |
           test "$VERDICT" = ACCEPT
           test -s accepted.html
-          python - <<'PY'
+          python -I -X utf8 - <<'PY'
           import hashlib, json, os
           from pathlib import Path
           doc = json.loads(Path('accepted.json').read_bytes())
@@ -355,4 +365,4 @@ jobs:
           test "$VERDICT" = REJECT
           test "$PASSED" = false
           test "$EXIT_CODE" = 1
-          python -c 'import json; assert json.load(open("rejected.json"))["redelivery"]["changed"] == ["sample.jsonl"]'
+          python -I -X utf8 -c 'import json; assert json.load(open("rejected.json"))["redelivery"]["changed"] == ["sample.jsonl"]'

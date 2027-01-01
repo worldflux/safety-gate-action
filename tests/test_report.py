@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
+from pathlib import Path
 
 REPORT_PY = Path(__file__).resolve().parent.parent / "report.py"
 VALID_SHA = "a" * 64
@@ -224,6 +224,7 @@ def test_inspect_onnx_any_issue_nan_rc0_rejected(tmp_path: Path) -> None:
 
 def test_action_yml_embedded_onnx_sha_executes_cleanly(tmp_path: Path) -> None:
     import hashlib
+
     import yaml
 
     action_yml = Path(__file__).resolve().parent.parent / "action.yml"
@@ -323,7 +324,7 @@ def test_contract_install_preflight(tmp_path):
                    WF_WHEELHOUSE_DIR="", WF_INSTALL_ZSTD="false", WF_INSTALL_LZ4="false",
                    WF_INSTALL_PARQUET="false", WF_ACTION_PATH=str(tmp_path), BINARY=binary)
         proc = subprocess.run(["bash", "-c", 'wflux(){ echo "wflux $BINARY"; }\npython(){ echo "$@"; }\n'+script],
-                              env=env, capture_output=True, text=True)
+                              env=env, capture_output=True, text=True, check=False)
         assert proc.returncode == expected, (proc.stdout, proc.stderr)
         if offline == "false":
             assert "worldflux-cli>=3.8.0,<4.0.0" in proc.stdout
@@ -378,29 +379,52 @@ def test_conversion_install_preflight(tmp_path):
     import yaml
 
     doc = yaml.safe_load((REPORT_PY.parent / "action.yml").read_text(encoding="utf-8"))
-    script = next(s["run"] for s in doc["runs"]["steps"]
-                  if s.get("name") == "Install worldflux-cli (wflux)")
-    base = dict(PATH=os.environ["PATH"], GITHUB_ACTION_PATH=str(REPORT_PY.parent), WF_MODE="verify-conversion", WF_CONVERSION="plan.json",
-                WF_INPUT_CONTRACT="", WF_OFFLINE="true", WF_WHEELHOUSE_DIR="",
-                WF_INSTALL_ZSTD="false", WF_INSTALL_LZ4="false", WF_INSTALL_PARQUET="false",
-                WF_ACTION_PATH=str(tmp_path), BINARY="3.10.0", WF_BASELINE="a", WF_CANDIDATE="b")
+    script = next(s["run"] for s in doc["runs"]["steps"] if s.get("name") == "Install worldflux-cli (wflux)")
+    base = {
+        "PATH": os.environ["PATH"],
+        "GITHUB_ACTION_PATH": str(REPORT_PY.parent),
+        "WF_MODE": "verify-conversion",
+        "WF_CONVERSION": "plan.json",
+        "WF_INPUT_CONTRACT": "",
+        "WF_OFFLINE": "true",
+        "WF_WHEELHOUSE_DIR": "",
+        "WF_INSTALL_ZSTD": "false",
+        "WF_INSTALL_LZ4": "false",
+        "WF_INSTALL_PARQUET": "false",
+        "WF_ACTION_PATH": str(tmp_path),
+        "BINARY": "3.10.0",
+        "WF_BASELINE": "a",
+        "WF_CANDIDATE": "b",
+    }
     stub = """wflux(){ echo "wflux $BINARY"; }
 python(){ echo "$@"; return "${PROBE:-0}"; }
 """
     for options, expected in [
-        (dict(BINARY="3.9.0"), 2), ({}, 0), (dict(BINARY="4.0.0"), 2),
-        (dict(WF_CONVERSION=" "), 2), (dict(WF_CONVERSION="x\ny"), 2),
-        (dict(WF_MODE="audit"), 2), (dict(WF_MODE="diff", WF_CONVERSION="", WF_ACCEPTANCE="a"), 2),
-        (dict(WF_BASELINE="  "), 2), (dict(WF_CANDIDATE=""), 2), (dict(WF_ACCEPTANCE=" "), 2),
-        (dict(WF_INSTALL_VIDEO="yes"), 2), (dict(WF_INSTALL_VIDEO="true"), 0),
-        (dict(WF_INSTALL_VIDEO="true", PROBE="1"), 2),
-        (dict(WF_INSTALL_VIDEO="true", WF_OFFLINE="false"), 0),
-        (dict(WF_INSTALL_VIDEO="false", WF_OFFLINE="false"), 0),
-        (dict(WF_INSTALL_VIDEO="", WF_OFFLINE="false"), 0),
-        (dict(WF_OFFLINE="false"), 0),
+        ({"BINARY": "3.9.0"}, 2),
+        ({}, 0),
+        ({"BINARY": "4.0.0"}, 2),
+        ({"WF_CONVERSION": " "}, 2),
+        ({"WF_CONVERSION": "x\ny"}, 2),
+        ({"WF_MODE": "audit"}, 2),
+        ({"WF_MODE": "diff", "WF_CONVERSION": "", "WF_ACCEPTANCE": "a"}, 2),
+        ({"WF_BASELINE": "  "}, 2),
+        ({"WF_CANDIDATE": ""}, 2),
+        ({"WF_ACCEPTANCE": " "}, 2),
+        ({"WF_INSTALL_VIDEO": "yes"}, 2),
+        ({"WF_INSTALL_VIDEO": "true"}, 0),
+        ({"WF_INSTALL_VIDEO": "true", "PROBE": "1"}, 2),
+        ({"WF_INSTALL_VIDEO": "true", "WF_OFFLINE": "false"}, 0),
+        ({"WF_INSTALL_VIDEO": "false", "WF_OFFLINE": "false"}, 0),
+        ({"WF_INSTALL_VIDEO": "", "WF_OFFLINE": "false"}, 0),
+        ({"WF_OFFLINE": "false"}, 0),
     ]:
-        proc = subprocess.run(["bash", "-c", stub + script], env={**base, **options},
-                              capture_output=True, text=True)
+        proc = subprocess.run(
+            ["bash", "-c", stub + script],
+            env={**base, **options},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
         assert proc.returncode == expected, (options, proc.stdout, proc.stderr)
         if options.get("WF_OFFLINE") == "false":
             assert ("av>=14,<20" in proc.stdout) == (options.get("WF_INSTALL_VIDEO") == "true")
@@ -411,19 +435,28 @@ def test_lineage_pinned_only(tmp_path, monkeypatch):
     receipt = tmp_path / "fields"
     monkeypatch.setenv("WF_PIN", VALID_SHA)
     for code, verdict in [(0, "VERIFIED"), (1, "BROKEN"), (3, "INCOMPLETE")]:
-        valid = dict(verdict=verdict, failure_count=str(int(code != 0)),
-                     passed="false" if code else "true", report_sha256="b"*64,
-                     lineage_sha256=VALID_SHA if not code else "")
-        for patch in [{}, {"verdict":"RECORDED"}, {"failure_count":"2"}, {"report_sha256":"bad"},
-                      {"passed":"true" if code else "false"}] + ([] if code else [{"lineage_sha256":"c"*64}]):
-            receipt.write_text("".join(f"{k}={v}\n" for k,v in {**valid,**patch}.items()), encoding="utf8")
+        valid = {
+            "verdict": verdict,
+            "failure_count": str(int(code != 0)),
+            "passed": "false" if code else "true",
+            "report_sha256": "b" * 64,
+            "lineage_sha256": VALID_SHA if not code else "",
+        }
+        for patch in [
+            {},
+            {"verdict": "RECORDED"},
+            {"failure_count": "2"},
+            {"report_sha256": "bad"},
+            {"passed": "true" if code else "false"},
+        ] + ([] if code else [{"lineage_sha256": "c" * 64}]):
+            receipt.write_text("".join(f"{k}={v}\n" for k, v in {**valid, **patch}.items()), encoding="utf8")
             for policy in ["", "not-verified", "none"]:
                 monkeypatch.setenv("WF_FAIL_ON", policy)
                 rc, out, _ = _run_report("lineage", code, receipt, tmp_path)
                 if patch or policy == "none":
                     assert rc and out["outcome"] == "error" and not out["report_sha256"]
                 else:
-                    assert rc == code and out["outcome"] == {0:"pass",1:"finding",3:"incomplete"}[code]
+                    assert rc == code and out["outcome"] == {0: "pass", 1: "finding", 3: "incomplete"}[code]
 
 
 def test_lineage_install(tmp_path):
@@ -431,25 +464,48 @@ def test_lineage_install(tmp_path):
 
     doc = yaml.safe_load((REPORT_PY.parent / "action.yml").read_text(encoding="utf-8"))
     script = next(s["run"] for s in doc["runs"]["steps"] if s.get("name") == "Install worldflux-cli (wflux)")
-    base = dict(PATH=os.environ["PATH"], GITHUB_ACTION_PATH=str(REPORT_PY.parent), WF_MODE="lineage", WF_EVIDENCE="receipts", WF_PIN=VALID_SHA,
-                WF_INPUT_CONTRACT="", WF_OFFLINE="true", WF_WHEELHOUSE_DIR="", WF_INSTALL_ZSTD="false",
-                WF_INSTALL_LZ4="false", WF_INSTALL_PARQUET="false", WF_ACTION_PATH=str(tmp_path),
-                WF_CANDIDATE="data", BINARY="3.11.0")
+    base = {
+        "PATH": os.environ["PATH"],
+        "GITHUB_ACTION_PATH": str(REPORT_PY.parent),
+        "WF_MODE": "lineage",
+        "WF_EVIDENCE": "receipts",
+        "WF_PIN": VALID_SHA,
+        "WF_INPUT_CONTRACT": "",
+        "WF_OFFLINE": "true",
+        "WF_WHEELHOUSE_DIR": "",
+        "WF_INSTALL_ZSTD": "false",
+        "WF_INSTALL_LZ4": "false",
+        "WF_INSTALL_PARQUET": "false",
+        "WF_ACTION_PATH": str(tmp_path),
+        "WF_CANDIDATE": "data",
+        "BINARY": "3.11.0",
+    }
     stub = 'wflux(){ echo "wflux $BINARY"; }\npython(){ echo "$@"; }\n'
     for case, expected in [
-        ({}, 0), (dict(BINARY="3.10.0"), 2), (dict(BINARY="4.0.0"), 2), (dict(BINARY="3.20.0"), 0),
-        (dict(WF_EVIDENCE=""), 2), (dict(WF_MODE="accept"), 2), (dict(WF_FAIL_ON="none"), 2),
-        (dict(WF_PIN=""), 2), (dict(WF_PIN="x"*64), 2), (dict(WF_BASELINE="\na"), 2),
-        (dict(WF_OFFLINE="false"), 0),
+        ({}, 0),
+        ({"BINARY": "3.10.0"}, 2),
+        ({"BINARY": "4.0.0"}, 2),
+        ({"BINARY": "3.20.0"}, 0),
+        ({"WF_EVIDENCE": ""}, 2),
+        ({"WF_MODE": "accept"}, 2),
+        ({"WF_FAIL_ON": "none"}, 2),
+        ({"WF_PIN": ""}, 2),
+        ({"WF_PIN": "x" * 64}, 2),
+        ({"WF_BASELINE": "\na"}, 2),
+        ({"WF_OFFLINE": "false"}, 0),
     ]:
-        proc = subprocess.run(["bash", "-c", stub + script], env={**base, **case}, capture_output=True, text=True)
+        proc = subprocess.run(
+            ["bash", "-c", stub + script], env={**base, **case}, capture_output=True, text=True, check=False
+        )
         assert proc.returncode == expected, (case, proc.stdout, proc.stderr)
         if case.get("WF_OFFLINE") == "false":
             assert "worldflux-cli>=3.11.0,<4.0.0" in proc.stdout
         if expected == 2:
             message = {
-                "WF_EVIDENCE": "single-line paths", "WF_BASELINE": "single-line paths",
-                "WF_MODE": "require mode=lineage", "WF_FAIL_ON": "only supports fail-on",
+                "WF_EVIDENCE": "single-line paths",
+                "WF_BASELINE": "single-line paths",
+                "WF_MODE": "require mode=lineage",
+                "WF_FAIL_ON": "only supports fail-on",
                 "WF_PIN": "trusted lowercase",
             }.get(next(iter(case)), "stable WorldFlux" if case.get("BINARY") == "4.0.0" else ">=3.11.0")
             assert message in proc.stdout + proc.stderr
@@ -498,7 +554,7 @@ wflux(){
   echo "WFLUX_STUB_CALLED"
   local expected
   expected="$(CDPATH= cd -- "$EXPECTED" && pwd -P)" || return 99
-  test "$(dirname "$GITHUB_OUTPUT")" = "$expected" || return 99
+  test "$(dirname "$(dirname "$GITHUB_OUTPUT")")" = "$expected" || return 99
   printf '%s\\n' passed=true failure_count=0 verdict=VERIFIED "lineage_sha256=$WF_PIN" "report_sha256=$WF_PIN" > "$GITHUB_OUTPUT"
 }
 """
@@ -509,7 +565,7 @@ wflux(){
             out.unlink(missing_ok=True)
             env.update(TMPDIR=directory.as_posix(), EXPECTED=directory.resolve().as_posix())
             proc = subprocess.run([bash, "--noprofile", "--norc", "run.sh"],
-                                  cwd=tmp_path, env=env, capture_output=True, encoding="utf-8", errors="replace")
+                                  cwd=tmp_path, env=env, capture_output=True, encoding="utf-8", errors="replace", check=False)
             assert proc.returncode == expected, (proc.stdout, proc.stderr)
             assert ("WFLUX_STUB_CALLED" in proc.stdout) == (expected == 0)
             fields = dict(line.split("=", 1) for line in out.read_text(encoding="utf-8").splitlines())
@@ -525,6 +581,7 @@ wflux(){
 def _lineage_release_fingerprint(root):
     """Cover shared setup, runner, lineage case and epilogue. The ONNX branches differ."""
     import hashlib
+
     import yaml
 
     doc = yaml.safe_load((root / "action.yml").read_text(encoding="utf-8"))
@@ -541,5 +598,5 @@ def _lineage_release_fingerprint(root):
 
 def test_lineage_release_parity():
     """Refresh the pin only after comparing both checkouts in the release workspace."""
-    expected = "d533b5f2420935a7b02593e5287ecb9eba2f96fbf7bc0e3934b27a9662d98c8f"
+    expected = "c6e5254b3b6baea27181e3eba0ac928f3b0ffe2ad602f86dc42828443dc354f6"
     assert _lineage_release_fingerprint(REPORT_PY.parent) == expected

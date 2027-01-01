@@ -174,7 +174,7 @@ inputs:
     required: false
     default: ''
   github-summary:
-    description: 'Write Markdown summary to $GITHUB_STEP_SUMMARY (structured $GITHUB_OUTPUT values are always written)'
+    description: 'Write the verdict in Markdown and any CLI details as plain text to $GITHUB_STEP_SUMMARY. Disabling the summary keeps structured $GITHUB_OUTPUT values.'
     required: false
     default: 'true'
   install-zstd:
@@ -189,6 +189,10 @@ inputs:
     description: 'Install `pyarrow` automatically for LeRobot .parquet dataset inspection'
     required: false
     default: 'false'
+  cli-version:
+    description: 'Exact worldflux-cli 3.x.y release for reproducible runs and redelivery comparisons (e.g. 3.11.0)'
+    required: false
+    default: ''
   python-version:
     description: 'Python version to set up when installing worldflux-cli'
     required: false
@@ -246,7 +250,7 @@ runs:
   using: 'composite'
   steps:
     - name: Set up Python
-      uses: actions/setup-python@v5
+      uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
       with:
         python-version: ${{ inputs.python-version }}
 
@@ -254,6 +258,7 @@ runs:
       shell: bash
       env:
         WF_ACTION_PATH: ${{ github.action_path }}
+        WF_CLI_VERSION: ${{ inputs.cli-version }}
         WF_MODE: ${{ inputs.mode }}
         WF_PIN: ${{ inputs.lineage-sha256 }}
         WF_EVIDENCE: ${{ inputs.lineage-evidence }}
@@ -272,17 +277,13 @@ runs:
       run: |
         set -euo pipefail
         source "${GITHUB_ACTION_PATH:-$WF_ACTION_PATH}/lineage.sh"
-        pip_flags=()
+        # Bash 3.2 treats an empty array expansion as unbound under set -u.
+        pip_flags=(--disable-pip-version-check)
+        install_package() {
+          wf_run_logged python -I -m pip install "${pip_flags[@]}" "$@"
+        }
         cli_requirement='worldflux-cli>=3.0.0,<4.0.0'
         if [ -n "${WF_INPUT_CONTRACT:-}" ]; then
-          if [ "${WF_MODE:-}" != diff ]; then
-            echo "::error::input-contract requires mode=diff"
-            exit 2
-          fi
-          if [[ "$WF_INPUT_CONTRACT" =~ ^[[:space:]]+$ || "$WF_INPUT_CONTRACT" == *$'\n'* || "$WF_INPUT_CONTRACT" == *$'\r'* ]]; then
-            echo "::error::input-contract cannot be whitespace or contain line breaks"
-            exit 2
-          fi
           cli_requirement='worldflux-cli>=3.8.0,<4.0.0'
         fi
         if [ "${WF_MODE:-}" = lineage ]; then
@@ -291,104 +292,118 @@ runs:
         if [ "${WF_MODE:-}" = accept ]; then
           cli_requirement='worldflux-cli>=3.9.0,<4.0.0'
         fi
-        case "${WF_INSTALL_VIDEO:-false}" in
-          true|false) ;;
-          *) echo "::error::install-video must be true or false"; exit 2 ;;
-        esac
         if [ "${WF_MODE:-}" = verify-conversion ]; then
-          for arg in "${WF_BASELINE:-}" "${WF_CANDIDATE:-}" "${WF_CONVERSION:-}" "${WF_ACCEPTANCE:--}"; do
-            if [[ -z "$arg" || "$arg" =~ ^[[:space:]]+$ || "$arg" == *$'\n'* || "$arg" == *$'\r'* ]]; then
-              echo "::error::verify-conversion requires nonblank single-line paths for baseline, candidate, conversion-contract and any acceptance-receipt"
-              exit 2
-            fi
-          done
           cli_requirement='worldflux-cli>=3.10.0,<4.0.0'
-        elif [ -n "${WF_CONVERSION:-}${WF_ACCEPTANCE:-}" ]; then
-          echo "::error::conversion-contract and acceptance-receipt require mode=verify-conversion"
-          exit 2
+        fi
+        check_mode_version() {
+          local version="$1"
+          if [ -n "${WF_INPUT_CONTRACT:-}" ] && [[ ! "$version" =~ ^3[.]([89]|[1-9][0-9]+)[.] ]]; then
+            echo "::error::input-contract requires worldflux-cli >=3.8.0,<4.0.0"
+            exit 2
+          fi
+
+          if [ "${WF_MODE:-}" = accept ] && [[ ! "$version" =~ ^3[.](9|[1-9][0-9]+)[.] ]]; then
+            echo "::error::accept requires worldflux-cli >=3.9.0,<4.0.0"
+            exit 2
+          fi
+
+          if [ "${WF_MODE:-}" = verify-conversion ] && [[ ! "$version" =~ ^3[.][1-9][0-9]+[.] ]]; then
+            echo "::error::verify-conversion requires worldflux-cli >=3.10.0,<4.0.0"
+            exit 2
+          fi
+
+          if [ "${WF_MODE:-}" = lineage ] && [[ ! "$version" =~ ^3[.](1[1-9]|[2-9][0-9]|[1-9][0-9]{2,})[.] ]]; then
+            echo "::error::lineage requires worldflux-cli >=3.11.0,<4.0.0"
+            exit 2
+          fi
+        }
+        if [ -n "${WF_CLI_VERSION:-}" ]; then
+          if [[ ! "$WF_CLI_VERSION" =~ ^3[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)$ ]]; then
+            echo "::error::cli-version must be a stable 3.x.y release such as 3.11.0." >&2
+            exit 2
+          fi
+          check_mode_version "$WF_CLI_VERSION"
+          cli_requirement="worldflux-cli==${WF_CLI_VERSION}"
         fi
         if [ -n "$WF_WHEELHOUSE_DIR" ]; then
           if [ ! -d "$WF_WHEELHOUSE_DIR" ]; then
-            echo "wflux error: wheelhouse-dir does not exist or is not a directory: $WF_WHEELHOUSE_DIR" >&2
+            echo "wflux error: wheelhouse-dir does not exist or is not a directory." >&2
             exit 2
           fi
-          pip_flags+=(--no-index --find-links "$WF_WHEELHOUSE_DIR")
+          pip_flags+=(--no-index "--find-links=$WF_WHEELHOUSE_DIR")
         fi
         if [ "$WF_OFFLINE" = "true" ] && [ -z "$WF_WHEELHOUSE_DIR" ]; then
+          # Keep pip --user packages visible. Clear PYTHONPATH before site
+          # startup and remove the implicit -c path on Python 3.10 as well.
+          probe_package() {
+            PYTHONPATH='' PYTHONSAFEPATH=1 python -B -c 'import os, sys
+        cwd = os.path.realpath(os.getcwd())
+        sys.path[:] = [p for p in sys.path if p and os.path.realpath(p) != cwd]
+        __import__(sys.argv[1])' "$1" >/dev/null 2>&1
+          }
           if ! command -v wflux >/dev/null 2>&1; then
             echo "wflux error: offline mode requires wheelhouse-dir or a pre-installed wflux executable on PATH." >&2
             exit 2
           fi
           if [ "$WF_INSTALL_ZSTD" = "true" ]; then
-            if ! python -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 14) else 1)"; then
-              if ! python -c "import zstandard" >/dev/null 2>&1; then
+            if ! python -I -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 14) else 1)"; then
+              if ! probe_package zstandard; then
                 echo "wflux error: offline mode requires pre-installed zstandard (or pass wheelhouse-dir)." >&2
                 exit 2
               fi
             fi
           fi
-          if [ "$WF_INSTALL_LZ4" = "true" ] && ! python -c "import lz4" >/dev/null 2>&1; then
+          if [ "$WF_INSTALL_LZ4" = "true" ] && ! probe_package lz4; then
             echo "wflux error: offline mode requires pre-installed lz4 (or pass wheelhouse-dir)." >&2
             exit 2
           fi
-          if [ "${WF_INSTALL_VIDEO:-false}" = true ] && ! python -c "import av" >/dev/null 2>&1; then
+          if [ "${WF_INSTALL_VIDEO:-false}" = true ] && ! probe_package av; then
             echo "wflux error: offline video checks require PyAV (or pass wheelhouse-dir)." >&2
             exit 2
           fi
-          if [ "$WF_INSTALL_PARQUET" = "true" ] && ! python -c "import pyarrow" >/dev/null 2>&1; then
+          if [ "$WF_INSTALL_PARQUET" = "true" ] && ! probe_package pyarrow; then
             echo "wflux error: offline mode requires pre-installed pyarrow (or pass wheelhouse-dir)." >&2
             exit 2
           fi
         else
-          if [ -f "$WF_ACTION_PATH/../../packages/worldflux-cli/pyproject.toml" ]; then
-            if [ "$WF_OFFLINE" = "true" ] || [ -n "$WF_WHEELHOUSE_DIR" ]; then
-              python -m pip install --no-deps --no-build-isolation "${pip_flags[@]}" "$WF_ACTION_PATH/../../packages/worldflux-cli"
-            else
-              python -m pip install --no-deps "$WF_ACTION_PATH/../../packages/worldflux-cli"
-            fi
+          if [ -z "${WF_CLI_VERSION:-}" ] && [ -f "$WF_ACTION_PATH/../../packages/worldflux-cli/pyproject.toml" ]; then
+            local_flags=(--no-deps)
+            if [ -n "$WF_WHEELHOUSE_DIR" ]; then local_flags+=(--no-build-isolation); fi
+            install_package "${local_flags[@]}" "$WF_ACTION_PATH/../../packages/worldflux-cli"
           else
-            python -m pip install "${pip_flags[@]}" "$cli_requirement"
+            install_package "$cli_requirement"
           fi
           if [ "$WF_INSTALL_ZSTD" = "true" ]; then
-            if ! python -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 14) else 1)"; then
-              python -m pip install "${pip_flags[@]}" 'zstandard>=0.22,<1.0'
+            if ! python -I -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 14) else 1)"; then
+              install_package 'zstandard>=0.22,<1.0'
             fi
           fi
           if [ "$WF_INSTALL_LZ4" = "true" ]; then
-            python -m pip install "${pip_flags[@]}" 'lz4>=4.0,<5.0'
+            install_package 'lz4>=4.0,<5.0'
           fi
           if [ "${WF_INSTALL_VIDEO:-false}" = true ]; then
-            python -m pip install "${pip_flags[@]}" 'av>=14,<20'
+            install_package 'av>=14,<20'
           fi
           if [ "$WF_INSTALL_PARQUET" = "true" ]; then
-            python -m pip install "${pip_flags[@]}" 'pyarrow>=15.0,<25.0'
+            install_package 'pyarrow>=15.0,<25.0'
           fi
         fi
-        actual="$(wflux --version)" || exit 2
-        if [[ ! "$actual" =~ ^wflux[[:space:]]3[.][0-9]+[.][0-9]+$ ]]; then
+        actual="$(GITHUB_OUTPUT='' GITHUB_STEP_SUMMARY='' wflux --version 2>/dev/null)" || {
+          echo "::error::Could not determine the WorldFlux CLI version." >&2
+          exit 2
+        }
+        actual="${actual%$'\r'}"
+        if [[ ! "$actual" =~ ^wflux[[:blank:]]3[.][0-9]+[.][0-9]+$ ]]; then
           echo "wflux error: Action v2 requires a stable WorldFlux CLI 3.x.y release." >&2
           exit 2
         fi
 
-        if [ -n "${WF_INPUT_CONTRACT:-}" ] && [[ ! "$actual" =~ ^wflux[[:space:]]3[.]([89]|[1-9][0-9]+)[.] ]]; then
-          echo "::error::input-contract requires worldflux-cli >=3.8.0,<4.0.0"
+        installed_version="${actual#wflux?}"
+        if [ -n "${WF_CLI_VERSION:-}" ] && [ "$installed_version" != "$WF_CLI_VERSION" ]; then
+          echo "::error::Installed wflux version does not match cli-version $WF_CLI_VERSION." >&2
           exit 2
         fi
-
-        if [ "${WF_MODE:-}" = accept ] && [[ ! "$actual" =~ ^wflux[[:space:]]3[.](9|[1-9][0-9]+)[.] ]]; then
-          echo "::error::accept requires worldflux-cli >=3.9.0,<4.0.0"
-          exit 2
-        fi
-
-        if [ "${WF_MODE:-}" = verify-conversion ] && [[ ! "$actual" =~ ^wflux[[:space:]]3[.][1-9][0-9]+[.] ]]; then
-          echo "::error::verify-conversion requires worldflux-cli >=3.10.0,<4.0.0"
-          exit 2
-        fi
-
-        if [ "${WF_MODE:-}" = lineage ] && [[ ! "$actual" =~ ^wflux[[:space:]]3[.](1[1-9]|[2-9][0-9]|[1-9][0-9]{2,})[.] ]]; then
-          echo "::error::lineage requires worldflux-cli >=3.11.0,<4.0.0"
-          exit 2
-        fi
+        check_mode_version "$installed_version"
 
     - name: Run WorldFlux Safety Gate
       id: run-gate
@@ -441,61 +456,60 @@ runs:
 
         # No CLI result exists on a preflight failure. Do not advertise old artifacts.
         preflight_error() {
-          if [ -n "${GITHUB_OUTPUT:-}" ]; then
-            printf '%s\n' outcome=error exit_code=2 passed=false failure_count=1 verdict=FAIL_CLI_ERROR \
-              report_path= json_path= sarif_path= junit_path= report_sha256= \
-              baseline_input_status= candidate_input_status= input_contract_sha256= >> "$GITHUB_OUTPUT"
+          local output="${GITHUB_OUTPUT:-}"
+          if [[ -n "$output" && ! -L "$output" && ( ! -e "$output" || -f "$output" ) ]]; then
+            {
+              printf '%s\n' outcome=error exit_code=2 passed=false failure_count=1 verdict=FAIL_CLI_ERROR \
+                report_path= json_path= sarif_path= junit_path= report_sha256= \
+                baseline_input_status= candidate_input_status= input_contract_sha256= >> "$output"
+            } 2>/dev/null && return 0
           fi
+          echo "::error::Could not write WorldFlux results to GITHUB_OUTPUT." >&2
+          return 2
         }
-        trap preflight_error EXIT
-        source "${GITHUB_ACTION_PATH:-$WF_ACTION_PATH}/lineage.sh"
-        if [ -n "${WF_INPUT_CONTRACT:-}" ] && [ "$WF_MODE" != diff ]; then
-          echo "::error::input-contract requires mode=diff"
-          exit 2
-        fi
+        work_dir=""
+        result=""
+        details=""
+        publishing=false
+        finish() {
+          local status=$?
+          trap - EXIT
+          if [ "$publishing" = false ]; then preflight_error || status=2; fi
+          if [ -n "$result" ]; then rm -f -- "$result" || status=2; fi
+          if [ -n "$details" ]; then rm -f -- "$details" || status=2; fi
+          if [ -n "$work_dir" ]; then rmdir -- "$work_dir" || status=2; fi
+          exit "$status"
+        }
+        trap finish EXIT
+        trap 'exit 129' HUP
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+        action_path="${GITHUB_ACTION_PATH:-$WF_ACTION_PATH}"
+        source "$action_path/lineage.sh"
         if [ -n "${WF_MANIFEST:-}${WF_REQUIREMENTS:-}${WF_PREVIOUS:-}" ] && [ "$WF_MODE" != accept ]; then
           echo "::error::delivery-manifest, requirements and previous-receipt require mode=accept"
-          exit 2
-        fi
-        if [ "${WF_MODE:-}" = verify-conversion ]; then
-          for arg in "${WF_BASELINE:-}" "${WF_CANDIDATE:-}" "${WF_CONVERSION:-}" "${WF_ACCEPTANCE:--}"; do
-            if [[ -z "$arg" || "$arg" =~ ^[[:space:]]+$ || "$arg" == *$'\n'* || "$arg" == *$'\r'* ]]; then
-              echo "::error::verify-conversion requires nonblank single-line paths for baseline, candidate, conversion-contract and any acceptance-receipt"
-              exit 2
-            fi
-          done
-        elif [ -n "${WF_CONVERSION:-}${WF_ACCEPTANCE:-}" ]; then
-          echo "::error::conversion-contract and acceptance-receipt require mode=verify-conversion"
           exit 2
         fi
         cand="$WF_CANDIDATE"
         policy_file="$WF_POLICY_FILE"
         if [ -n "$WF_LEGACY_POLICY" ]; then
-          legacy_lower="$(printf '%s' "$WF_LEGACY_POLICY" | tr '[:upper:]' '[:lower:]')"
-          if [[ "$legacy_lower" == *.toml ]] && [ -z "$policy_file" ]; then
+          if [[ "$WF_LEGACY_POLICY" == *.[tT][oO][mM][lL] ]] && [ -z "$policy_file" ]; then
             policy_file="$WF_LEGACY_POLICY"
           elif [ -z "$cand" ]; then
             cand="$WF_LEGACY_POLICY"
           fi
         fi
-        cand_lower="$(printf '%s' "$cand" | tr '[:upper:]' '[:lower:]')"
         if [[ "$cand" == -* ]]; then cand="./$cand"; fi
         baseline_arg="$WF_BASELINE"
         if [[ "$baseline_arg" == -* ]]; then baseline_arg="./$baseline_arg"; fi
         perturb="${WF_PERTURB:-$WF_SCENARIOS}"
-
-        for out_file in "$WF_REPORT" "$WF_JSON" "$WF_SARIF" "$WF_JUNIT" "$WF_CSV" "$WF_FIXES"; do
-          if [ -n "$out_file" ]; then
-            mkdir -p -- "$(dirname -- "$out_file")"
-          fi
-        done
 
         add_common_policy_flags() {
           if [ -n "$WF_PROFILE" ]; then
             args+=(--profile "$WF_PROFILE")
           fi
           if [ -n "$policy_file" ]; then
-            args+=(--policy "$policy_file")
+            args+=("--policy=$policy_file")
           fi
           if [ "$WF_IGNORE_NK" = "true" ]; then
             args+=(--ignore-non-kinematic)
@@ -508,29 +522,60 @@ runs:
           fi
         }
 
+        run_cli() {
+          case "$2" in
+            curate|chunk-audit|sim-check|inspect-onnx)
+              GITHUB_OUTPUT='' GITHUB_STEP_SUMMARY='' "$@" > "$result"
+              ;;
+            *)
+              GITHUB_OUTPUT="$result" GITHUB_STEP_SUMMARY="$details" "$@"
+              ;;
+          esac
+        }
+
+        prepare_scratch() {
+          # Resolve symlinks for lineage on macOS. The sentinel protects a
+          # directory name ending in LF from command substitution.
+          local scratch
+          scratch="$(CDPATH='' cd -P -- "${TMPDIR:-${RUNNER_TEMP:-/tmp}}" && printf '%s.' "$PWD")" || return 2
+          scratch="${scratch%.}"
+          work_dir="$(mktemp -d "${scratch%/}/worldflux.XXXXXXXXXX")" || return 2
+          result="$(mktemp "$work_dir/result.XXXXXXXXXX")" || return 2
+          if [ "$WF_GH_SUMMARY" = true ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            details="$(mktemp "$work_dir/summary.XXXXXXXXXX")" || return 2
+          fi
+        }
+
         run_check() {
           # Only the current invocation may establish that an evaluation ran.
           # Never infer success from a possibly stale json-path in the workspace.
           local rc=0
-          if [ "$2" = lineage ]; then
-            # macOS /var and /tmp are links. Use the physical runner scratch path
-            # for our own result only, retaining strict checks on user paths.
-            local scratch
-            scratch="$(CDPATH= cd -P -- "${TMPDIR:-/tmp}" && pwd -P)" || return 2
-            result="$(mktemp "${scratch%/}/worldflux.XXXXXXXXXX")" || return 2
-          else
-            result="$(mktemp)"
+          if [ -n "$WF_REPORT$WF_JSON$WF_SARIF$WF_JUNIT$WF_CSV$WF_FIXES" ]; then
+            # Native path handling preserves trailing newlines in directory
+            # names and understands both separators on Windows.
+            python -I -X utf8 -c 'import os, sys
+        from pathlib import Path
+        try:
+            reserved = {Path(os.environ[k]).resolve() for k in (
+                "GITHUB_OUTPUT", "GITHUB_STEP_SUMMARY", "GITHUB_ENV", "GITHUB_PATH", "GITHUB_STATE"
+            ) if os.environ.get(k)}
+            paths = [Path(p) for p in sys.argv[1:] if p]
+            for path in paths:
+                if path.resolve() in reserved or any(path.exists() and dst.exists() and path.samefile(dst) for dst in reserved):
+                    raise ValueError("reserved destination")
+            for path in paths:
+                path.parent.mkdir(parents=True, exist_ok=True)
+        except (OSError, RuntimeError, ValueError):
+            print("::error::Invalid or reserved artifact path.", file=sys.stderr)
+            sys.exit(2)' "$WF_REPORT" "$WF_JSON" "$WF_SARIF" "$WF_JUNIT" "$WF_CSV" "$WF_FIXES"
           fi
-          trap 'rm -f -- "$result"' EXIT
-          case "$2" in
-            curate|chunk-audit|sim-check|inspect-onnx)
-              "$@" > "$result" || rc=$?
-              ;;
-            *)
-              GITHUB_OUTPUT="$result" "$@" || rc=$?
-              ;;
-          esac
-          python -I -X utf8 "$GITHUB_ACTION_PATH/report.py" "$2" "$rc" "$result"
+          prepare_scratch 2>/dev/null || {
+            echo "::error::Could not create private WorldFlux temporary files." >&2
+            return 2
+          }
+          wf_run_logged run_cli "$@" || rc=$?
+          publishing=true
+          python -I -X utf8 "$action_path/report.py" "$2" "$rc" "$result" "$details"
         }
 
         case "$WF_MODE" in
@@ -539,17 +584,19 @@ runs:
               echo "::error::inputs.candidate (or inputs.policy) is required for mode=audit"
               exit 2
             fi
-            if [[ "$cand_lower" == *.onnx ]]; then
+            if [[ "$cand" == *.[oO][nN][nN][xX] ]]; then
               if [ -n "$perturb" ] || [ -n "$WF_MIN_EVALUATED" ] || [ -n "$WF_FIXES" ] || [ -n "$WF_REPORT" ]; then
                 echo "::warning::Static .onnx inspection ignores rollout-only inputs (perturb, min-evaluated, export-fixes, report-path)."
               fi
               args=("$cand" --format json)
               if [ -n "$WF_JSON" ]; then
-                args+=(--json "$WF_JSON")
+                args+=("--json=$WF_JSON")
               fi
               onnx_sha="$(python -I -X utf8 -c 'import hashlib, os, stat, sys
         try:
-            fd = os.open(sys.argv[1], os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            if not stat.S_ISREG(os.lstat(sys.argv[1]).st_mode):
+                raise OSError("Expected a regular ONNX file")
+            fd = os.open(sys.argv[1], os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
             try:
                 if not stat.S_ISREG(os.fstat(fd).st_mode):
                     print("")
@@ -565,6 +612,10 @@ runs:
                     os.close(fd)
         except OSError:
             print("")' "$cand")"
+              if [ -z "$onnx_sha" ]; then
+                echo "::error::Could not read a regular ONNX checkpoint."
+                exit 2
+              fi
               WF_ONNX_FAIL_ON=none WF_EXPECTED_FILE_SHA256="$onnx_sha" run_check wflux inspect-onnx "${args[@]}"
               exit $?
             fi
@@ -572,11 +623,11 @@ runs:
             args=("$cand" --fail-on "$fail_on")
             add_common_policy_flags
             if [ -n "$perturb" ]; then args+=(--perturb "$perturb"); fi
-            if [ -n "$WF_REPORT" ]; then args+=(--report "$WF_REPORT"); fi
-            if [ -n "$WF_JSON" ]; then args+=(--json "$WF_JSON"); fi
-            if [ -n "$WF_SARIF" ]; then args+=(--sarif "$WF_SARIF"); fi
-            if [ -n "$WF_JUNIT" ]; then args+=(--junit "$WF_JUNIT"); fi
-            if [ -n "$WF_FIXES" ]; then args+=(--export-fixes "$WF_FIXES"); fi
+            if [ -n "$WF_REPORT" ]; then args+=("--report=$WF_REPORT"); fi
+            if [ -n "$WF_JSON" ]; then args+=("--json=$WF_JSON"); fi
+            if [ -n "$WF_SARIF" ]; then args+=("--sarif=$WF_SARIF"); fi
+            if [ -n "$WF_JUNIT" ]; then args+=("--junit=$WF_JUNIT"); fi
+            if [ -n "$WF_FIXES" ]; then args+=("--export-fixes=$WF_FIXES"); fi
             add_gh_summary_flag
             run_check wflux audit "${args[@]}"
             ;;
@@ -595,11 +646,11 @@ runs:
             args+=(--fail-on "$fail_on")
             add_common_policy_flags
             if [ -n "$perturb" ]; then args+=(--perturb "$perturb"); fi
-            if [ -n "$WF_REPORT" ]; then args+=(--report "$WF_REPORT"); fi
-            if [ -n "$WF_JSON" ]; then args+=(--json "$WF_JSON"); fi
-            if [ -n "$WF_SARIF" ]; then args+=(--sarif "$WF_SARIF"); fi
-            if [ -n "$WF_JUNIT" ]; then args+=(--junit "$WF_JUNIT"); fi
-            if [ -n "$WF_FIXES" ]; then args+=(--export-fixes "$WF_FIXES"); fi
+            if [ -n "$WF_REPORT" ]; then args+=("--report=$WF_REPORT"); fi
+            if [ -n "$WF_JSON" ]; then args+=("--json=$WF_JSON"); fi
+            if [ -n "$WF_SARIF" ]; then args+=("--sarif=$WF_SARIF"); fi
+            if [ -n "$WF_JUNIT" ]; then args+=("--junit=$WF_JUNIT"); fi
+            if [ -n "$WF_FIXES" ]; then args+=("--export-fixes=$WF_FIXES"); fi
             add_gh_summary_flag
             WF_FAIL_ON="$fail_on" run_check wflux diff "${args[@]}"
             ;;
@@ -610,12 +661,12 @@ runs:
             fail_on="${WF_FAIL_ON:-any-failure}"
             args=("$target" --fail-on "$fail_on")
             add_common_policy_flags
-            if [ -n "$WF_REPORT" ]; then args+=(--report "$WF_REPORT"); fi
-            if [ -n "$WF_JSON" ]; then args+=(--json "$WF_JSON"); fi
-            if [ -n "$WF_SARIF" ]; then args+=(--sarif "$WF_SARIF"); fi
-            if [ -n "$WF_JUNIT" ]; then args+=(--junit "$WF_JUNIT"); fi
-            if [ -n "$WF_CSV" ]; then args+=(--csv "$WF_CSV"); fi
-            if [ -n "$WF_FIXES" ]; then args+=(--export-fixes "$WF_FIXES"); fi
+            if [ -n "$WF_REPORT" ]; then args+=("--report=$WF_REPORT"); fi
+            if [ -n "$WF_JSON" ]; then args+=("--json=$WF_JSON"); fi
+            if [ -n "$WF_SARIF" ]; then args+=("--sarif=$WF_SARIF"); fi
+            if [ -n "$WF_JUNIT" ]; then args+=("--junit=$WF_JUNIT"); fi
+            if [ -n "$WF_CSV" ]; then args+=("--csv=$WF_CSV"); fi
+            if [ -n "$WF_FIXES" ]; then args+=("--export-fixes=$WF_FIXES"); fi
             add_gh_summary_flag
             run_check wflux batch "${args[@]}"
             ;;
@@ -627,19 +678,19 @@ runs:
             fi
             args=("$cand")
             if [ -n "$baseline_arg" ]; then args+=(--baseline "$baseline_arg"); fi
-            if [ -n "$WF_POLICY_BASE" ]; then args+=(--policy-base "$WF_POLICY_BASE"); fi
-            if [ -n "$WF_POLICY_CAND" ]; then args+=(--policy-cand "$WF_POLICY_CAND"); fi
+            if [ -n "$WF_POLICY_BASE" ]; then args+=("--policy-base=$WF_POLICY_BASE"); fi
+            if [ -n "$WF_POLICY_CAND" ]; then args+=("--policy-cand=$WF_POLICY_CAND"); fi
             if [ -n "$WF_MIN_EVALUATED" ]; then args+=(--min-evaluated "$WF_MIN_EVALUATED"); fi
             if [ -n "$perturb" ]; then args+=(--perturb "$perturb"); fi
             add_common_policy_flags
-            if [ -n "$WF_REPORT" ]; then args+=(--report "$WF_REPORT"); fi
-            if [ -n "$WF_JSON" ]; then args+=(--json "$WF_JSON"); fi
-            if [ -n "$WF_SARIF" ]; then args+=(--sarif "$WF_SARIF"); fi
-            if [ -n "$WF_JUNIT" ]; then args+=(--junit "$WF_JUNIT"); fi
-            if [ -n "$WF_FIXES" ]; then args+=(--export-fixes "$WF_FIXES"); fi
+            if [ -n "$WF_REPORT" ]; then args+=("--report=$WF_REPORT"); fi
+            if [ -n "$WF_JSON" ]; then args+=("--json=$WF_JSON"); fi
+            if [ -n "$WF_SARIF" ]; then args+=("--sarif=$WF_SARIF"); fi
+            if [ -n "$WF_JUNIT" ]; then args+=("--junit=$WF_JUNIT"); fi
+            if [ -n "$WF_FIXES" ]; then args+=("--export-fixes=$WF_FIXES"); fi
             add_gh_summary_flag
             if [ ! -f "$cand" ]; then
-              echo "::error::Candidate input file not found: $cand"
+              echo "::error::Candidate input file not found for mode=gate"
               exit 2
             fi
             run_check wflux gate "${args[@]}"
@@ -659,14 +710,14 @@ runs:
             if [ -n "$WF_BODY_REGION" ]; then args+=(--body-region "$WF_BODY_REGION"); fi
             if [ "$WF_SELF_EVOLVING" = "true" ]; then args+=(--self-evolving-ml); fi
             if [ "$WF_UNFORESEEN" = "true" ]; then args+=(--unforeseen); fi
-            if [ -n "$WF_BASELINE_ONNX" ]; then args+=(--baseline-onnx "$WF_BASELINE_ONNX"); fi
-            if [ -n "$WF_CANDIDATE_ONNX" ]; then args+=(--candidate-onnx "$WF_CANDIDATE_ONNX"); fi
+            if [ -n "$WF_BASELINE_ONNX" ]; then args+=("--baseline-onnx=$WF_BASELINE_ONNX"); fi
+            if [ -n "$WF_CANDIDATE_ONNX" ]; then args+=("--candidate-onnx=$WF_CANDIDATE_ONNX"); fi
             add_common_policy_flags
-            if [ -n "$WF_REPORT" ]; then args+=(--html "$WF_REPORT"); fi
-            if [ -n "$WF_SARIF" ]; then args+=(--sarif "$WF_SARIF"); fi
-            if [ -n "$WF_JUNIT" ]; then args+=(--junit "$WF_JUNIT"); fi
+            if [ -n "$WF_REPORT" ]; then args+=("--html=$WF_REPORT"); fi
+            if [ -n "$WF_SARIF" ]; then args+=("--sarif=$WF_SARIF"); fi
+            if [ -n "$WF_JUNIT" ]; then args+=("--junit=$WF_JUNIT"); fi
             if [ -n "$WF_JSON" ]; then
-              args+=(--format json --out "$WF_JSON")
+              args+=(--format json "--out=$WF_JSON")
             else
               args+=(--format text)
             fi
@@ -681,7 +732,7 @@ runs:
             fi
             fail_on="${WF_FAIL_ON:-over-budget}"
             args=("$cand" --hardware "${WF_HARDWARE:-thor-humanoid}" --hz "${WF_HZ:-200}" --fail-on "$fail_on")
-            if [ -n "$WF_JSON" ]; then args+=(--json "$WF_JSON"); fi
+            if [ -n "$WF_JSON" ]; then args+=("--json=$WF_JSON"); fi
             add_gh_summary_flag
             run_check wflux check-onnx-budget "${args[@]}"
             ;;
@@ -746,7 +797,7 @@ runs:
             if [[ "$target" == -* ]]; then target="./$target"; fi
             args=("$target" --k-iqr "${WF_K_IQR:-1.5}" --chunk-size "${WF_CHUNK_SIZE:-16}" --json)
             if [ "$WF_IGNORE_NK" = "true" ]; then args+=(--ignore-non-kinematic); fi
-            if [ -n "$WF_JSON" ]; then args+=(--out "$WF_JSON"); fi
+            if [ -n "$WF_JSON" ]; then args+=("--out=$WF_JSON"); fi
             if [ "$WF_FAIL_ON" = "review" ]; then
               args+=(--fail-on-review)
             else
@@ -762,7 +813,7 @@ runs:
             fi
             args=("$cand" --chunk-size "${WF_CHUNK_SIZE:-16}" --control-hz "${WF_HZ:-30}" --json)
             if [ "$WF_IGNORE_NK" = "true" ]; then args+=(--ignore-non-kinematic); fi
-            if [ -n "$WF_JSON" ]; then args+=(--out "$WF_JSON"); fi
+            if [ -n "$WF_JSON" ]; then args+=("--out=$WF_JSON"); fi
             args+=(--fail-on-issues)
             run_check wflux chunk-audit "${args[@]}"
             ;;
@@ -774,15 +825,15 @@ runs:
               exit 2
             fi
             args=("$sim_cfg" --json)
-            if [ -n "$WF_SIM_TARGET" ]; then args+=(--target "$WF_SIM_TARGET"); fi
-            if [ -n "$WF_SIM_ONNX" ]; then args+=(--onnx "$WF_SIM_ONNX"); fi
-            if [ -n "$WF_JSON" ]; then args+=(--out "$WF_JSON"); fi
+            if [ -n "$WF_SIM_TARGET" ]; then args+=("--target=$WF_SIM_TARGET"); fi
+            if [ -n "$WF_SIM_ONNX" ]; then args+=("--onnx=$WF_SIM_ONNX"); fi
+            if [ -n "$WF_JSON" ]; then args+=("--out=$WF_JSON"); fi
             args+=(--fail-on-issues)
             run_check wflux sim-check "${args[@]}"
             ;;
 
           *)
-            echo "::error::Unsupported WorldFlux action mode '$WF_MODE'. Expected one of: audit, accept, lineage, verify-conversion, diff, batch, gate, mod-gate, onnx-budget, curate, chunk-audit, sim-check"
+            echo "::error::Unsupported WorldFlux action mode. Expected one of: audit, accept, lineage, verify-conversion, diff, batch, gate, mod-gate, onnx-budget, curate, chunk-audit, sim-check"
             exit 2
             ;;
         esac
